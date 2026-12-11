@@ -120,5 +120,74 @@ class QrTooLong(Sandbox):
         self.assertIn("error", result)
 
 
+class UpdateTitle(Sandbox):
+    # 改标题失效（2026-12-11 实测）：Room/update 用 platform=pc_link 时接口只回
+    # audit_title_status=0「进入审核」、标题不生效（一直是默认标题）；platform=web
+    # 回 status=2「先发后审」、标题立刻生效。且接口 code=0 不等于生效，送审中
+    # 不能拿请求里的新标题当结果汇报。
+    def _login_state(self):
+        state = self.root / "state"
+        state.mkdir()
+        os.environ["MIYU_STATE_DIR"] = str(state)
+        (state / "credentials.json").write_text(
+            json.dumps({"cookies": {"SESSDATA": "fake", "bili_jct": "fake", "DedeUserID": "1"}}), encoding="utf-8")
+        C = self.mod.BiliClient
+        C.nav = lambda client: {"mid": 1, "uname": "测试"}
+        C.room_id_by_uid = lambda client, uid: 123
+        return C
+
+    def test_update_room_uses_web_platform(self):
+        seen = {}
+
+        def fake_call(client, base, path, method="GET", params=None, data=None,
+                      headers=None, sign=None, raw=False):
+            seen.update(path=path, data=dict(data or {}))
+            return {"audit_info": {"audit_title_status": 2, "audit_title_reason": "先发后审"}}
+
+        self.mod.BiliClient.call = fake_call
+        client = self.mod.BiliClient({"bili_jct": "fake"})
+        client.update_room(123, title="新标题")
+        self.assertEqual(seen["path"], "/room/v1/Room/update")
+        self.assertEqual(seen["data"].get("platform"), "web",
+                         f"改标题必须用 platform=web，pc_link 只会进审核不生效：{seen['data']}")
+        self.assertEqual(seen["data"].get("title"), "新标题")
+
+    def test_update_pending_audit_not_reported_as_done(self):
+        C = self._login_state()
+        # 服务器始终是旧标题（标题只是送审）。
+        C.room_info = lambda client, room_id: {
+            "live_status": 1, "area_id": 371, "title": "旧标题",
+            "parent_area_name": "虚拟主播", "area_name": "虚拟日常"}
+        C.update_room = lambda client, room_id, title=None, area_id=None: {
+            "audit_info": {"audit_title_status": 0, "audit_title_reason": "进入审核",
+                           "audit_title": title}}
+        code, out = self.call({"command": "update", "title": "新标题", "format": "json"})
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)["data"]
+        self.assertEqual(data["title"], "旧标题")
+        self.assertEqual(data["changed"], [])
+        self.assertIs(data.get("title_pending_audit"), True)
+        self.assertEqual(data.get("requested_title"), "新标题")
+
+    def test_update_applied_reported(self):
+        C = self._login_state()
+        titles = iter(["旧标题", "新标题"])
+
+        def room_info(client, room_id):
+            return {"live_status": 1, "area_id": 371, "title": next(titles, "新标题"),
+                    "parent_area_name": "虚拟主播", "area_name": "虚拟日常"}
+
+        C.room_info = room_info
+        C.update_room = lambda client, room_id, title=None, area_id=None: {
+            "audit_info": {"audit_title_status": 2, "audit_title_reason": "先发后审",
+                           "audit_title": title}}
+        code, out = self.call({"command": "update", "title": "新标题", "format": "json"})
+        self.assertEqual(code, 0, out)
+        data = json.loads(out)["data"]
+        self.assertEqual(data["title"], "新标题")
+        self.assertEqual(data["changed"], ["title"])
+        self.assertNotIn("title_pending_audit", data)
+
+
 if __name__ == "__main__":
     unittest.main()

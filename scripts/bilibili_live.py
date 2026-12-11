@@ -271,8 +271,15 @@ class BiliClient:
                          params={"show_pinyin": "1"}, headers={"origin": LIVE_BASE})
 
     def update_room(self, room_id, title=None, area_id=None):
-        """标题和分区打的是同一个接口，合成一次发：连发两次第二次会被挡成「操作太频繁」(-1)。"""
-        data = {"room_id": str(room_id), "platform": "pc_link",
+        """标题和分区打的是同一个接口，合成一次发：连发两次第二次会被挡成「操作太频繁」(-1)。
+
+        platform 必须用 "web"：实测（2026-12-11）pc_link 改标题只返回
+        audit_title_status=0「进入审核」、标题不生效（一直是默认标题）；
+        web 返回 status=2「先发后审」、标题立刻生效。上游 bili-live-hime
+        用的还是 pc_link，那边一样失效，所以这里不跟它。startLive/
+        stopLive 仍用 pc_link（开播实测正常），不要一起改。
+        """
+        data = {"room_id": str(room_id), "platform": "web",
                 "csrf": self.csrf, "csrf_token": self.csrf}
         if title is not None:
             data["title"] = title
@@ -1060,14 +1067,38 @@ def op_update(sess, args):
                 "area_id": info.get("area_id")}
     # 先解析分区再动直播间：名字写错不该留下改了一半的状态
     new_area = _pick_area(sess, area) if area else None
-    sess.client.update_room(room_id, title=title, area_id=new_area["id"] if new_area else None)
-    changed = (["title"] if title else []) + (["area"] if new_area else [])
-    live = int(info.get("live_status", 0)) == 1
-    result = {"room_id": room_id, "title": title or previous["title"],
-              "area": area_label(new_area) if new_area else previous["area"],
-              "area_id": new_area["id"] if new_area else previous["area_id"],
+    update_data = sess.client.update_room(room_id, title=title,
+                                          area_id=new_area["id"] if new_area else None)
+    audit = update_data.get("audit_info") if isinstance(update_data, dict) else None
+    # 接口 code=0 不等于已经生效：标题可能只是送审（audit_title_status=0
+    # 「进入审核」），房间标题还是旧的。所以改完重新读一次，以实际值为准汇报，
+    # 别拿请求里的新标题当结果（以前就是这样误报「改好了」）。
+    try:
+        actual = sess.client.room_info(room_id)
+    except ToolError:
+        actual = info
+    changed = []
+    if title and actual.get("title") != previous["title"]:
+        changed.append("title")
+    if new_area and actual.get("area_id") != previous["area_id"]:
+        changed.append("area")
+    live = int(actual.get("live_status", info.get("live_status", 0))) == 1
+    result = {"room_id": room_id, "title": actual.get("title"),
+              "area": "%s / %s" % (actual.get("parent_area_name"), actual.get("area_name")),
+              "area_id": actual.get("area_id"),
               "changed": changed, "previous": previous, "is_live": live}
-    if live:
+    if audit:
+        result["audit_info"] = audit
+    if title and actual.get("title") != title:
+        result["title_pending_audit"] = True
+        result["requested_title"] = title
+        reason = (audit or {}).get("audit_title_reason") or ""
+        status = (audit or {}).get("audit_title_status")
+        result["warning"] = (
+            "标题已提交但还没生效（审核状态 %s%s），当前标题仍是「%s」。"
+            "审核通过后才会变，稍后再用 status 确认，别连着重复改。"
+            % (status, ("：" + reason) if reason else "", actual.get("title")))
+    elif live and changed:
         result["warning"] = "直播间正在直播，改动已经对观众生效。"
     return result
 
@@ -1105,12 +1136,25 @@ def op_start(sess, args):
     info = sess.client.room_info(room_id)
     was_live = int(info.get("live_status", 0)) == 1
     chosen = _pick_area(sess, area) if area else None
+    title_pending_reason = ""
     if title or chosen:
-        sess.client.update_room(room_id, title=title, area_id=chosen["id"] if chosen else None)
-    if title:
-        info["title"] = title
-    if chosen:
-        info.update(area_id=chosen["id"], area_name=chosen["name"], parent_area_name=chosen["parent_name"])
+        update_data = sess.client.update_room(room_id, title=title,
+                                              area_id=chosen["id"] if chosen else None)
+        # 同 op_update：改完重新读，以实际生效的标题/分区为准，别假设已改成功
+        try:
+            info = sess.client.room_info(room_id)
+        except ToolError:
+            if title:
+                info["title"] = title
+            if chosen:
+                info.update(area_id=chosen["id"], area_name=chosen["name"],
+                            parent_area_name=chosen["parent_name"])
+        else:
+            if title and info.get("title") != title:
+                audit = (update_data.get("audit_info")
+                         if isinstance(update_data, dict) else None)
+                title_pending_reason = ((audit or {}).get("audit_title_reason")
+                                        or "标题正在审核")
 
     area_v2 = info.get("area_id")
     if not area_v2:
@@ -1147,6 +1191,11 @@ def op_start(sess, args):
               "area_id": area_v2, "was_live": was_live, "streams": streams}
     if primary:
         result["server"], result["stream_key"] = primary["address"], primary["key"]
+    if title_pending_reason:
+        result["title_pending_audit"] = True
+        result["warning"] = ("标题已提交但还没生效（%s），开播用的是当前标题「%s」。"
+                             "审核通过后用 status 确认。"
+                             % (title_pending_reason, info.get("title")))
     return result
 
 
@@ -1180,14 +1229,28 @@ def render(command, data):
         if extra:
             lines.append("另有 %d 条备用线路，format=json 可见。" % extra)
         lines.append("服务器填 OBS 的「服务器」，推流码填「串流密钥」；推流码是敏感凭据，别发给别人。下播用 command=stop。")
+        if data.get("warning"):
+            lines.append(data["warning"])
     elif command == "update":
         changed = data["changed"]
-        lines.append("已改%s · 直播间 %s" % ("、".join({"title": "标题", "area": "分区"}[c] for c in changed),
-                                          data["room_id"]))
-        lines.append("标题：%s%s" % (data["title"], "（原：%s）" % data["previous"]["title"]
-                                    if "title" in changed else ""))
-        lines.append("分区：%s（id %s%s）" % (data["area"], data["area_id"],
-                                             "，原 %s" % data["previous"]["area"] if "area" in changed else ""))
+        if data.get("title_pending_audit"):
+            lines.append("标题已提交审核、还没生效 · 直播间 %s" % data["room_id"])
+            lines.append("想改成：%s" % data.get("requested_title", "-"))
+            lines.append("当前标题：%s（原：%s）" % (data["title"], data["previous"]["title"]))
+            if "area" in changed:
+                lines.append("分区已改：%s（id %s，原 %s）" % (data["area"], data["area_id"],
+                                                          data["previous"]["area"]))
+        elif changed:
+            lines.append("已改%s · 直播间 %s" % ("、".join({"title": "标题", "area": "分区"}[c] for c in changed),
+                                              data["room_id"]))
+            lines.append("标题：%s%s" % (data["title"], "（原：%s）" % data["previous"]["title"]
+                                        if "title" in changed else ""))
+            lines.append("分区：%s（id %s%s）" % (data["area"], data["area_id"],
+                                                 "，原 %s" % data["previous"]["area"] if "area" in changed else ""))
+        else:
+            lines.append("已提交，设置与原来相同（没有变化）· 直播间 %s" % data["room_id"])
+            lines.append("标题：%s" % data["title"])
+            lines.append("分区：%s（id %s）" % (data["area"], data["area_id"]))
         if data.get("warning"):
             lines.append(data["warning"])
     elif command == "areas":
