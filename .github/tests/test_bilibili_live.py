@@ -189,5 +189,71 @@ class UpdateTitle(Sandbox):
         self.assertNotIn("title_pending_audit", data)
 
 
+class StartTitle(Sandbox):
+    # 同 bili-live-hime：标题存在本地，每次开播前都提交一遍（2026-12-24）。
+    DEFAULT = "bilibili主播的直播间"
+
+    def setUp(self):
+        super().setUp()
+        state = self.root / "state"
+        state.mkdir()
+        os.environ["MIYU_STATE_DIR"] = str(state)
+        (state / "credentials.json").write_text(
+            json.dumps({"cookies": {"SESSDATA": "fake", "bili_jct": "fake"}}), encoding="utf-8")
+        self.room = {"title": self.DEFAULT, "live_status": 0, "area_id": 1062,
+                     "parent_area_name": "知识", "area_name": "AI"}
+        self.updates = []
+        self.update_error = False
+        C = self.mod.BiliClient
+        C.nav = lambda c: {"mid": 1, "uname": "测试"}
+        C.room_id_by_uid = lambda c, uid: 123
+        C.room_info = lambda c, rid: dict(self.room)
+        C.live_version = lambda c: {"curr_version": "1", "build": 1}
+
+        def update(c, rid, title=None, area_id=None):
+            self.updates.append(title)
+            if self.update_error:
+                raise self.mod.ApiError(-1, "操作太频繁")
+            if title:
+                self.room["title"] = title
+            return {}
+
+        def start(c, *args):
+            self.room["live_status"] = 1
+            return {"code": 0, "data": {"rtmp": {"addr": "rtmp://x/", "code": "k"}}}
+
+        C.update_room, C.start_live = update, start
+
+    def start(self, **args):
+        code, out = self.call({"command": "start", "format": "json", **args})
+        self.assertEqual(code, 0, out)
+        return json.loads(out)["data"]
+
+    def test_saved_title_submitted_every_start(self):
+        self.call({"command": "update", "title": "搞机"})
+        self.room["title"] = self.DEFAULT
+        self.assertEqual(self.start()["title"], "搞机")
+        self.start()
+        self.assertEqual(self.updates, ["搞机"] * 3)
+
+    def test_start_title_is_saved(self):
+        self.start(title="聊天")
+        self.room["title"] = self.DEFAULT
+        self.assertEqual(self.start()["title"], "聊天")
+
+    def test_nothing_saved(self):
+        self.assertEqual(self.start()["title"], self.DEFAULT)
+        self.assertEqual(self.updates, [])
+
+    def test_submit_failure_still_goes_live(self):
+        self.call({"command": "update", "title": "搞机"})
+        self.room["title"] = self.DEFAULT
+        self.update_error = True
+        data = self.start()
+        self.assertEqual(data["stream_key"], "k")
+        self.assertEqual(data["title"], self.DEFAULT)
+        self.assertIn("操作太频繁", data["warning"])
+
+
 if __name__ == "__main__":
     unittest.main()

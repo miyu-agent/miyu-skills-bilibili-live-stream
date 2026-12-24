@@ -779,6 +779,22 @@ def save_cookies(cookies):
                 private=True)
 
 
+def load_title(room_id):
+    """用户上次用本工具设的标题；没设过、或设的是别的直播间，交回 None。"""
+    data = _read_json(_state_file("room.json"))
+    if not isinstance(data, dict) or data.get("room_id") != room_id:
+        return None
+    return data.get("title") or None
+
+
+def save_title(room_id, title):
+    """存不下来不影响改标题和开播。"""
+    try:
+        _write_json(_state_file("room.json"), {"room_id": room_id, "title": title}, private=True)
+    except OSError:
+        pass
+
+
 def write_qr_image(url, filename):
     """给人扫的二维码写进工作区，交回绝对路径；由 AI 用 show 给人看。"""
     path = os.path.abspath(filename)
@@ -1077,6 +1093,8 @@ def op_update(sess, args):
         actual = sess.client.room_info(room_id)
     except ToolError:
         actual = info
+    if title:
+        save_title(room_id, title)
     changed = []
     if title and actual.get("title") != previous["title"]:
         changed.append("title")
@@ -1137,23 +1155,36 @@ def op_start(sess, args):
     was_live = int(info.get("live_status", 0)) == 1
     chosen = _pick_area(sess, area) if area else None
     title_pending_reason = ""
-    if title or chosen:
-        update_data = sess.client.update_room(room_id, title=title,
-                                              area_id=chosen["id"] if chosen else None)
+    # 同 bili-live-hime 的 handleStartStream：标题存在本地，每次开播前都提交一遍，
+    # 不依赖直播间里现存的标题（它会被 B 站改回默认）。
+    saved = None if title else load_title(room_id)
+    submit = title or saved
+    update_data = None
+    if submit or chosen:
+        try:
+            update_data = sess.client.update_room(room_id, title=submit,
+                                                  area_id=chosen["id"] if chosen else None)
+        except ToolError as exc:
+            # 用户这次明确要改的，失败就报错；只是重交存着的标题，失败了照常开播
+            if title or chosen:
+                raise
+            title_pending_reason = exc.message
+        if title:
+            save_title(room_id, title)
         # 同 op_update：改完重新读，以实际生效的标题/分区为准，别假设已改成功
         try:
             info = sess.client.room_info(room_id)
         except ToolError:
-            if title:
-                info["title"] = title
+            if submit and update_data is not None:
+                info["title"] = submit
             if chosen:
                 info.update(area_id=chosen["id"], area_name=chosen["name"],
                             parent_area_name=chosen["parent_name"])
         else:
-            if title and info.get("title") != title:
+            if submit and info.get("title") != submit:
                 audit = (update_data.get("audit_info")
                          if isinstance(update_data, dict) else None)
-                title_pending_reason = ((audit or {}).get("audit_title_reason")
+                title_pending_reason = (title_pending_reason or (audit or {}).get("audit_title_reason")
                                         or "标题正在审核")
 
     area_v2 = info.get("area_id")
